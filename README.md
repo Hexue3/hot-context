@@ -11,12 +11,14 @@
 
 | 路径 | 说明 |
 |---|---|
+| `engine/qwen4-sm89.patch` | **基线补丁**（上游 5d1dc8a0 → 打过补丁的树），从 Qwen4-8G-Turbo 的 `native/qwen4-sm89.patch` 带过来；先打它，再打 `ctx-resize.patch` |
+| `LICENSE` | MIT（Hexue3，覆盖本仓的补丁/胶水/文档）；`PolyStrata-LICENSE` 是上游 PolyStrata 的 MIT |
 | `engine/ctx-resize.patch` | 引擎改动（5 个文件，+/- 共 214 行）的 unified diff，相对打过基线补丁 `qwen4-sm89.patch` 的树（源码 diff，与架构无关） |
 | `engine/*.cpp *.hpp` | 改后的完整文件（`qwen4.cpp qwen4.hpp engine.cpp engine.hpp main.cpp`），与补丁同一状态 |
 | `python/ctx-resize.patch` | Python 侧改动（`serve.py`、`qwen_local/dispatch.py`、`qwen_local/session.py`） |
 | `python/...` | 改后的完整文件 |
 | `tools/set_context.ps1` | 双击菜单脚本（PowerShell，调 `POST /v1/context`） |
-| `tools/改上下文.bat` | 桌面上那个启动器（内部是绝对路径 `C:\Qwen4-8G-Turbo\tools\set_context.ps1`，换仓库要改这个路径） |
+| `tools/改上下文.bat` | 双击启动器（`%~dp0set_context.ps1`，相对路径） |
 
 ## 用
 
@@ -79,9 +81,12 @@ Invoke-RestMethod http://127.0.0.1:8051/v1/context -Method Post -ContentType 'ap
 ## 打补丁
 
 ```bash
-# 在打过基线补丁 qwen4-sm89.patch 的 PolyStrata 源码树（engine/src/poly 所在目录）上：
+# 1) 上游 PolyStrata 5d1dc8a0 上先打基线补丁（engine/ 目录里就有）：
+git apply  engine/qwen4-sm89.patch
+# 2) 再打热改上下文的引擎补丁（engine/src/poly 所在目录）：
 git apply  engine/ctx-resize.patch     # 或：patch -p1 < engine/ctx-resize.patch
-git apply  python/ctx-resize.patch     # 在 Qwen4-8G-Turbo 那条线（serve.py 所在目录）上
+# 3) Python 侧（Qwen4-8G-Turbo 那条线，serve.py 所在目录）：
+git apply  python/ctx-resize.patch
 ```
 
 然后按那条线的构建脚本重编 `strata-poly`（本机是 `build-bellstride2.bat`：vcvars64 + `cmake --build build-sm120 --target strata-poly`）。
