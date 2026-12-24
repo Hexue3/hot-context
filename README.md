@@ -14,20 +14,20 @@
 
 ## 我们在这条线上的优化
 
-- **运行时热改上下文**（本仓库主体）：`Engine::resize_context` / `Qwen4::resize_context` —— Qwen4 进程内 resize（pinned host KV 四表、QSA idx_pool、score、hk mark、QSA gather 原地重建；空闲时执行；失败自动回滚）；`CTX <tokens>` 与 `POST /v1/context`；256K↔512K 约 0.6–0.7 s
-- **引擎内动态内存回收**：proactive 高水位 working-set trim（`maybe_shrink_host_ram`，`STRATA_POLY_SELF_TRIM_HEADROOM_MIB` 默认 1536、`STRATA_POLY_SELF_TRIM_INTERVAL_MS` 3000），替代原来到软下限才动的锯齿；trim 改 detached 后台线程（`Session::TrimJob`），不再阻塞 decode（实测同步版 1.1 s 顿卡）
-- **自适应 cold-expert mirror**：上限由 context 与内存自动推导 —— `mirror = clamp(round(total×0.5 − host_kv_gib − max(3.0, total×0.18)), 2, 16)`（32G：256K→8 / 512K→5 / 1M→2 GiB；16G/64G 同理；显式 env 仍优先），config 里写死的值删掉
-- **修 `kv_format` 被静默忽略的 bug**：`lowbit_engine.py` 的 `kv = "q8_0" if slots > 1 else kv_format(...)`（之前 slots>1 时永远走 q8_0）
-- **上下文 256K → 512K**：`config/context.txt` = 524288，DSH `contextWindow` 524288（tests / lint 同步）
-- **A/B 后落地的调优**：`tail_skip=3`、`STRATA_POLY_HC_FP8=1`、cold-expert mirror 4→8 GiB（冷 prefill −11%）、`expert-swaps=32` 精调、上游 INSTANT_SAM15 移植到 sm_120、CPU threads 12→8 / PLE 32→8 等
-- **测过否决的**（避免重复踩）：nvfp4 KV（草稿接受率 81→65%）、`READ_MIB` 1024、`stage_next=1` / `stage_ahead=1024`、`window 12`（引擎上限 8）、单独 mirror 4→8 试 prefill
+- **运行时热改上下文**（本仓库主体）：`Engine::resize_context` / `CTX` / `POST /v1/context`；256K↔512K 约 0.6–0.7 s，失败自动回滚
+- **引擎内动态内存回收**：proactive 高水位 working-set trim + 改后台线程（不再卡 decode）
+- **自适应 cold-expert mirror**：上限按 context 与内存自动推导
+- 修了 `kv_format` 被静默忽略的 bug；上下文 256K → 512K
+- 另有多项 A/B 调优（tail_skip、HC_FP8、mirror 4→8 GiB、expert-swaps、INSTANT_SAM15 移植、CPU 线程 / PLE 等）及若干否决项
 
+完整台账见 [`TUNING.md`](TUNING.md)（§30–§38 是这一轮的自研优化）。
 `engine/ctx-resize.patch` 是相对基线（PolyStrata 5d1dc8a0 + `qwen4-sm89.patch`）的增量；基线补丁在 `engine/qwen4-sm89.patch`（先打它、再打 `ctx-resize.patch`）。
 
 ## 包内容
 
 | 路径 | 说明 |
 |---|---|
+| `TUNING.md` | 这条线的优化台账（2026-12-23 起，§30–§38 是这一轮的自研优化） |
 | `engine/qwen4-sm89.patch` | **基线补丁**（上游 5d1dc8a0 → 打过补丁的树），从 Qwen4-8G-Turbo 的 `native/qwen4-sm89.patch` 带过来；先打它，再打 `ctx-resize.patch` |
 | `LICENSE` | MIT（Hexue3，覆盖本仓的补丁/胶水/文档）；`PolyStrata-LICENSE` 是上游 PolyStrata 的 MIT |
 | `engine/ctx-resize.patch` | 引擎改动（5 个文件，+/- 共 214 行）的 unified diff，相对打过基线补丁 `qwen4-sm89.patch` 的树（源码 diff，与架构无关） |
