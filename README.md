@@ -21,7 +21,7 @@
 - 另有多项 A/B 调优（tail_skip、HC_FP8、mirror 4→8 GiB、expert-swaps、INSTANT_SAM15 移植、CPU 线程 / PLE 等）及若干否决项
 
 完整台账见 [`TUNING.md`](TUNING.md)（§30–§38 是这一轮的自研优化）。
-`engine/ctx-resize.patch` 是相对基线（PolyStrata 5d1dc8a0 + `qwen4-sm89.patch`）的增量；基线补丁在 `engine/qwen4-sm89.patch`（先打它、再打 `ctx-resize.patch`）。
+`engine/hot-context.patch` 是相对基线（PolyStrata 5d1dc8a0 + `qwen4-sm89.patch`）的增量（热改上下文 + 同线的 INSTANT_SAM15 移植 / working-set trim）；编译用 `engine/build-engine.ps1`（Windows，30/40/50 系都行）。
 
 ## 包内容
 
@@ -30,7 +30,9 @@
 | `TUNING.md` | 这条线的优化台账（2026-12-23 起，§30–§38 是这一轮的自研优化） |
 | `engine/qwen4-sm89.patch` | **基线补丁**（上游 5d1dc8a0 → 打过补丁的树），从 Qwen4-8G-Turbo 的 `native/qwen4-sm89.patch` 带过来；先打它，再打 `ctx-resize.patch` |
 | `LICENSE` | MIT（Hexue3，覆盖本仓的补丁/胶水/文档）；`PolyStrata-LICENSE` 是上游 PolyStrata 的 MIT |
-| `engine/ctx-resize.patch` | 引擎改动（5 个文件，+/- 共 214 行）的 unified diff，相对打过基线补丁 `qwen4-sm89.patch` 的树（源码 diff，与架构无关） |
+| `engine/local-sm120-msvc-fix.patch` | MSVC 编译修正（1 行：`__restrict` 声明对齐；只影响编译，不改行为） |
+| `engine/hot-context.patch` | 引擎改动（5 个文件）的 unified diff：热改上下文 + INSTANT_SAM15 移植 + working-set trim；相对「PolyStrata 5d1dc8a0 + `qwen4-sm89.patch`」的树（LF 行尾） |
+| `engine/build-engine.ps1` | Windows 编译脚本：架构自动探测 / `-Arch 86`\|`89`\|`120`；clone PolyStrata → 打 3 个补丁 → cmake/ninja → `lowbit\poly\qwen4-sm<arch>.exe` |
 | `engine/*.cpp *.hpp` | 改后的完整文件（`qwen4.cpp qwen4.hpp engine.cpp engine.hpp main.cpp`），与补丁同一状态 |
 | `python/ctx-resize.patch` | Python 侧改动（`serve.py`、`qwen_local/dispatch.py`、`qwen_local/session.py`） |
 | `python/...` | 改后的完整文件 |
@@ -95,15 +97,37 @@ Invoke-RestMethod http://127.0.0.1:8051/v1/context -Method Post -ContentType 'ap
 - lint 0、122 tests OK（Qwen4-8G-Turbo 那条线）；`quality89.py --limit 8` 8/8
 - 装了这版的 exe sha256: `05b272b4b714f19dad0d9917d2bad9d5209e466bba3b88b5f2614785562aaf46`
 
-## 打补丁
+## 编译（Windows · 任意架构：30 / 40 / 50 系）
 
-```bash
-# 1) 上游 PolyStrata 5d1dc8a0 上先打基线补丁（engine/ 目录里就有）：
-git apply  engine/qwen4-sm89.patch
-# 2) 再打热改上下文的引擎补丁（engine/src/poly 所在目录）：
-git apply  engine/ctx-resize.patch     # 或：patch -p1 < engine/ctx-resize.patch
-# 3) Python 侧（Qwen4-8G-Turbo 那条线，serve.py 所在目录）：
-git apply  python/ctx-resize.patch
+上游只给了 Linux + 40 系（sm_89）的自动编译（`deploy/linux/build-engine.sh`）。这仓带一个 Windows 版：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File engine\build-engine.ps1              # 自动探测本机架构（nvidia-smi compute_cap）
+powershell -ExecutionPolicy Bypass -File engine\build-engine.ps1 -Arch 86    # 30 系 -> qwen4-sm86.exe
+powershell -ExecutionPolicy Bypass -File engine\build-engine.ps1 -Arch 89    # 40 系 -> qwen4-sm89.exe
+powershell -ExecutionPolicy Bypass -File engine\build-engine.ps1 -Arch 120   # 50 系 -> qwen4-sm120.exe
 ```
 
-然后按那条线的构建脚本重编 `strata-poly`（本机是 `build-bellstride2.bat`：vcvars64 + `cmake --build build-sm120 --target strata-poly`）。
+脚本做的事：`git clone` PolyStrata @ `5d1dc8a0` 到 `<仓库>\PolyStrata`（已有就跳过）→ 依次打 3 个补丁
+（`qwen4-sm89.patch` → `local-sm120-msvc-fix.patch` → `hot-context.patch`）→
+`cmake -G Ninja -DCMAKE_CUDA_ARCHITECTURES=<arch>-real` → 编译 `strata-poly` → 拷成 `lowbit\poly\qwen4-sm<arch>.exe` 并打印 sha256。
+
+需要：VS 2022 Build Tools（MSVC 14.3x+ 的 C++ 生成工具）、CUDA Toolkit 12.8（nvcc）、CMake ≥ 3.24、Ninja、git。
+可选参数：`-Source`（PolyStrata 源码目录）、`-BuildDir`、`-Jobs`、`-CudaPath`、`-ConfigureOnly`（只配置不编译）。
+
+> sm_120 用 CUDA 12.8 编时 CMake 会警告「12.8 在 50 系长 prompt 上崩过，建议 13.0+」—— 本机在跑的 sm_120 exe 就是 12.8.93 编的，实测可用。
+
+## 打补丁（手动）
+
+```bash
+git clone https://github.com/simplexai-labs/PolyStrata
+cd PolyStrata && git checkout 5d1dc8a09b4fb8dacd18886c2c6e1a72d9dd0c30
+git config core.autocrlf false            # 补丁是 LF 的，Windows 上要先关掉行尾转换
+git apply ../hot-context/engine/qwen4-sm89.patch
+git apply ../hot-context/engine/local-sm120-msvc-fix.patch
+git apply ../hot-context/engine/hot-context.patch
+# Python 侧（Qwen4-8G-Turbo 那条线，serve.py 所在目录）：
+git apply ../hot-context/python/ctx-resize.patch
+```
+
+打完再跑 `engine\build-engine.ps1 -Source <PolyStrata 目录>`（脚本会看到补丁已打，直接编）。

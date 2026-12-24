@@ -1,0 +1,494 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 01b4b0e..7762a6b 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -1715,6 +1715,14 @@ void Engine::hfree(void* p) {
+     ck(cudaFreeHost(p), "freeing pinned memory");
+ }
+ 
++// What dmalloc() gave, given back.  Null is nothing.
++void Engine::dfree(void* p) {
++    if (!p) return;
++    const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
++    if (it != dev_allocs_.end()) dev_allocs_.erase(it);
++    ck(cudaFree(p), "freeing device memory");
++}
++
+ void Engine::free_h_res() noexcept {
+     h_res_buf_.release(
+         [](void* p) {
+@@ -6328,6 +6336,12 @@ bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out
+ 
+ // The cache gives up what it has and is filled again for another reserve.  The experts on their way into it
+ // arrive first: their slots are about to go.
++// Architectures that do not resize their context at runtime (Qwen4 does: qwen4.cpp).
++void Engine::resize_context(int tokens) {
++    (void) tokens;
++    throw std::runtime_error("this architecture does not resize its context at runtime");
++}
++
+ void Engine::resize_cache(int mib) {
+     for (Engine* e = this; e; e = e->next_.get()) e->resize_card_cache(mib);
+ }
+@@ -11081,6 +11095,16 @@ void Engine::note_host_ram_ok() {
+     if (next_) next_->note_host_ram_ok();
+ }
+ 
++void Engine::trim_own_working_set() {
++#if defined(_WIN32)
++    // -1/-1: remove as many pages as possible from this process's working set.  Pages are not
++    // discarded: clean mapped pages (GGUF / PLE table) go to standby, modified private pages are
++    // written to the page file; both come back on demand.  Pinned/locked pages (host KV, the
++    // pinned expert mirror) are not removable and stay in RAM.
++    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
++#endif
++}
++
+ size_t Engine::shrink_host_ram(size_t target_bytes) {
+     if (target_bytes == 0) return 0;
+     size_t freed = 0;
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index aaea0d3..d83622d 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -849,6 +849,12 @@ public:
+     /// experts used most so far.  Without VMM it gets no larger than load() made it.  Between calls that feed
+     /// tokens: the experts it gives up are computed on the CPU from then on, as any expert outside it.
+     void resize_cache(int mib);
++    /// 2026-12-24: --max-context changed in a loaded engine (Qwen4, q8_0 KV with a VRAM ring, one
++    /// sequence): the buffers sized by the context are made again at its new size and every cached KV is
++    /// dropped.  Between requests only: throws std::runtime_error where the engine cannot do it.
++    virtual void resize_context(int tokens);
++    /// The context the attention caches hold now (resize_context() changes it).
++    int context_tokens() const { return (int) opt_.max_context; }
+     /// Between requests: the cache gives up VRAM when little is free, and takes VRAM that came free (see the
+     /// definition for how much stays free).  True when it changed.
+     bool mind_vram();
+@@ -874,6 +880,13 @@ public:
+     void warn_host_ram_config() const;
+     void note_host_ram_ok();
+     size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
++    /// Local 2026-12-23 (engine-side dynamic reclaim): ask the OS to remove as many pages of THIS
++    /// process as possible from its working set.  Clean file-backed pages (mapped GGUF/PLE table
++    /// pages) return to standby and are re-read on demand; modified private pages are written to
++    /// the page file and faulted back.  No logical state is lost (the KV cache and the expert cache
++    /// stay valid) and no other process is touched.  Called by maybe_shrink_host_ram() before it
++    /// shrinks the host expert mirror.
++    void trim_own_working_set();
+     bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
+     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
+         return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
+@@ -915,6 +928,28 @@ public:
+     virtual bool metal_bell_defer_ok() const { return true; }
+     /// Core Engine layout as compiled into engine.cpp (for check_tu_abi() cross-TU verification).
+     PolyEngineAbiLayout core_abi_layout() const noexcept;
++    /// [local port of upstream d95f6a0] opt-in STRATA_POLY_INSTANT_SAM15 helpers (this tree builds sm_120 -> pre-SM80 = false).
++    static bool should_use_all_cached_policy(int cached_experts, int total_experts, bool pre_sm80) noexcept {
++        return total_experts > 0 && cached_experts >= total_experts && !pre_sm80;
++    }
++    /// Parse opt-in STRATA_POLY_INSTANT_SAM15 mode: 0 = greedy only (default), 1 = sampled when all experts cached (non-pre-SM80),
++    /// 2 = sampled unconditional (benchmark/ablation).
++    static int parse_instant_sam15_env(const char* v) noexcept {
++        if (!v) return 0;
++        const auto is_ws = [](char c) noexcept { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
++        while (*v && is_ws(*v)) ++v;
++        if (!*v) return 0;
++        if (v[0] != '1' && v[0] != '2') return 0;
++        const int mode = v[0] - '0';
++        for (const char* p = v + 1; *p; ++p) { if (!is_ws(*p)) return 0; }
++        return mode;
++    }
++    static bool should_allow_instant_sam15(int mode, float temperature, int cached_experts, int total_experts, bool pre_sm80) noexcept {
++        if (temperature <= 0.0f) return true;
++        if (mode == 2) return true;
++        if (mode == 1) return should_use_all_cached_policy(cached_experts, total_experts, pre_sm80);
++        return false;
++    }
+     /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
+     /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
+     virtual bool card_cache_bias() const { return false; }
+@@ -1732,6 +1767,7 @@ protected:
+     /// coherent (hipHostMallocCoherent), so the card never reads it from a cache; on CUDA all pinned memory is.
+     void* hmalloc(size_t bytes, const char* what, bool live = false);
+     void hfree(void* p);
++    void dfree(void* p);   ///< what dmalloc() gave, given back (dev_allocs_ drops it)
+     void alloc_h_res(int need_rows, size_t r_bytes);
+     void free_h_res() noexcept;
+     std::vector<uint8_t> ram_keep(const std::vector<float>* lately = nullptr) const;
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 1b51d7b..0f8a1ea 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -807,6 +807,17 @@ struct Session {
+     int64_t piece_max_tokens = 0;         // when > 0, caps a piece's tokens (while batch slots write)
+     strata::poly::PrefillSliceController prefill_slice{strata::poly::PrefillSliceConfig::from_env()};
+     Clock::time_point last_mild_shrink_{};
++    Clock::time_point last_proactive_trim_{};
++    bool has_proactive_trim_ = false;
++    // 2026-12-24 r2: SetProcessWorkingSetSize(-1,-1) over a ~15 GiB working set blocks for ~1 s (measured
++    // 1084 ms), so the proactive trim runs on a detached thread; the poll loop only picks the result up.
++    struct TrimJob {
++        std::atomic<bool> busy{false};
++        std::atomic<bool> report{false};
++        std::atomic<double> ms{0.0};
++        unsigned long long before_mib = 0;
++    };
++    std::shared_ptr<TrimJob> trim_job_ = std::make_shared<TrimJob>();
+     bool has_mild_shrink_ = false;
+     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
+     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
+@@ -1093,7 +1104,10 @@ struct Session {
+         return o;
+     }
+ 
+-    void maybe_shrink_host_ram(bool force = false) {
++    // idle=true marks the serve loop's idle poll (kept for callers' clarity; the proactive trim below does not
++    // depend on it — see the note at the trim itself).
++    void maybe_shrink_host_ram(bool force = false, bool idle = false) {
++        (void) idle;
+         if (!ram_policy || ram_policy->soft_floor_bytes() == 0) return;
+         std::unique_lock<std::mutex> lk(ram_policy->mu);
+         const Clock::time_point now = Clock::now();
+@@ -1101,7 +1115,58 @@ struct Session {
+         const auto avail = engine.effective_host_avail_bytes();
+         const auto decision = ram_policy->evaluate(now, avail, force);
+         lk.unlock();
++        // Local 2026-12-24: proactive ("smooth") reclaim.  Waiting for avail < soft_floor gives a sawtooth:
++        // avail falls to ~2.5 GiB, one full working-set trim jumps it back to ~14 GiB.  Also trim once avail
++        // is under soft_floor + headroom (STRATA_POLY_SELF_TRIM_HEADROOM_MIB, default 1536; 0 = old behaviour),
++        // rate-limited by STRATA_POLY_SELF_TRIM_INTERVAL_MS (default 3000).  Only this process's own pageable
++        // pages are touched (SetProcessWorkingSetSize(-1,-1)); they come back on demand.
++        static const bool self_trim_on = [] {
++            const char* v = std::getenv("STRATA_POLY_SELF_TRIM");
++            return !(v && v[0] == '0');
++        }();
++        static const uint64_t self_trim_headroom = []() -> uint64_t {
++            const char* v = std::getenv("STRATA_POLY_SELF_TRIM_HEADROOM_MIB");
++            const long long mib = (v && *v) ? std::atoll(v) : 1536;
++            return mib > 0 ? ((uint64_t) mib << 20) : (uint64_t) 0;
++        }();
++        static const double self_trim_interval_ms = []() -> double {
++            const char* v = std::getenv("STRATA_POLY_SELF_TRIM_INTERVAL_MS");
++            const double ms = (v && *v) ? std::atof(v) : 3000.0;
++            return ms > 0 ? ms : 3000.0;
++        }();
++        // 2026-12-24 r2: the trim blocked the decode loop for ~1 s (measured 1084 ms); the poll loop now
++        // launches it on a detached thread and only logs the result when it reports back.
++        if (trim_job_->report.exchange(false)) {
++            const uint64_t after_b = engine.effective_host_avail_bytes().value_or(0);
++            std::fprintf(stderr,
++                         "strata-poly: proactive self working-set trim: avail %llu -> %llu MiB (high watermark %llu MiB, soft floor %llu MiB, %.1f ms on a background thread)\n",
++                         trim_job_->before_mib, (unsigned long long) (after_b >> 20),
++                         (unsigned long long) ((ram_policy->soft_floor_bytes() + self_trim_headroom) >> 20),
++                         (unsigned long long) (ram_policy->soft_floor_bytes() >> 20), trim_job_->ms.load());
++        }
+         if (!decision.under_pressure) {
++            const uint64_t soft_b0 = ram_policy->soft_floor_bytes();
++            // 2026-12-24 r2: an idle-only guard was tried and dropped — the low avail it reacted to only shows up
++            // while a request is active (a prefill pulls the model file's pages in); idle avail is already high,
++            // so the guard fired zero trims.  Measured: busy trims cost no decode throughput (159.7/164.1).
++            if (self_trim_on && self_trim_headroom > 0 && avail &&
++                *avail < soft_b0 + self_trim_headroom && !trim_job_->busy.load() &&
++                (force || !has_proactive_trim_ || ms_since(last_proactive_trim_) >= self_trim_interval_ms)) {
++                trim_job_->before_mib = (unsigned long long) (*avail >> 20);
++                trim_job_->busy.store(true);
++                auto job = trim_job_;
++                std::thread([job]() {
++                    const Clock::time_point trim_t0 = Clock::now();
++#if defined(_WIN32)
++                    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
++#endif
++                    job->ms.store(ms_since(trim_t0));
++                    job->busy.store(false);
++                    job->report.store(true);
++                }).detach();
++                last_proactive_trim_ = now;
++                has_proactive_trim_ = true;
++            }
+             has_mild_shrink_ = false;
+             engine.note_host_ram_ok();
+             return;
+@@ -1112,6 +1177,31 @@ struct Session {
+         const bool trim_mapped = engine.uses_mapped_cold_experts();
+         const bool mapped_pressure = severe && engine.cold_lut_file_backed();
+         if (!trim_mapped && !mapped_pressure && avail && severe) kept.clear_auto_prefixes();
++        // Local 2026-12-23: engine-side dynamic reclaim, cheapest first.  The pressure monitor has
++        // seen available RAM below its soft floor.  Before dropping host expert pages (which sends
++        // CPU experts back to the GGUF file and makes a 64K cache-miss prefill ~8x slower), ask the
++        // OS to trim THIS process's working set: clean mapped GGUF/PLE pages go to standby and are
++        // re-read on demand, modified private pages go to the page file; the KV cache and the
++        // expert cache stay logically valid and no other process is touched.
++        // STRATA_POLY_SELF_TRIM=0 turns this stage off (old behaviour: shrink the mirror first).
++        if (self_trim_on && avail && *avail < soft_b &&
++            (force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0)) {
++            const uint64_t before = *avail;
++            engine.trim_own_working_set();
++            const uint64_t after_b = engine.effective_host_avail_bytes().value_or(before);
++            last_mild_shrink_ = now;
++            has_mild_shrink_ = true;
++            if (after_b > before) {
++                std::fprintf(stderr,
++                             "strata-poly: self working-set trim: avail %llu -> %llu MiB (hard floor %llu MiB): engine reclaimed its own pages before any host-expert shrink\n",
++                             (unsigned long long) (before >> 20), (unsigned long long) (after_b >> 20),
++                             (unsigned long long) (ram_policy->floor_bytes() >> 20));
++            }
++            if (after_b >= ram_policy->floor_bytes()) {
++                engine.note_host_ram_ok();
++                return;
++            }
++        }
+         std::optional<uint64_t> after;
+         size_t eng_freed = 0;
+         if (severe || force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0) {
+@@ -1596,10 +1686,18 @@ struct Session {
+                     const int max_sam = std::max(most - 1, aimd_cap - 1);
+                     sam_k = sam.propose_two(max_sam, sam_buf.data(), sam_match, 6, sam2_buf, sam2_k, sam2_match);
+                     // Tier 1 (Adaptive Tile-Aligned SAM Copy Ramp):
+-                    // Jump straight to captured M=15 on a strong exact suffix match (sam_match >= 8 && sam_k >= 10),
++                    // Jump straight to captured M=15 on a strong exact suffix match (sam_match >= 8 && sam_k >= 10)
+                     // or ramp 15 -> 31 -> 63 on verified copy streaks (100% lossless greedy equivalence).
++                    // Instant M=15 is greedy (temperature <= 0) by default (matching 362d5092f); opt in during sampled
++                    // decode with STRATA_POLY_INSTANT_SAM15=1 (all-cached non-pre-SM80 GPUs) or =2 (unconditional).
+                     const int min_burst_streak = engine.can_fuse_draft() ? 2 : 1;
+-                    const bool instant_sam15 = s.temperature <= 0.0f && sam_match >= 8 && sam_k >= 10 && aimd_cap >= 15;
++                    static const int instant_sam15_mode =
++                        strata::poly::Engine::parse_instant_sam15_env(std::getenv("STRATA_POLY_INSTANT_SAM15"));
++                    const bool instant_sam15 =
++                        strata::poly::Engine::should_allow_instant_sam15(
++                            instant_sam15_mode, s.temperature,
++                            engine.cached_experts(), engine.total_experts(), false /* local port: sm_120 build */) &&
++                        sam_match >= 8 && sam_k >= 10 && aimd_cap >= 15;
+                     const int eff_burst_win = instant_sam15 ? std::max(aimd_win, std::min(15, aimd_cap)) : aimd_win;
+                     if ((instant_sam15 || (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most)) &&
+                         eff_burst_win > most && engine.can_burst_window()) {
+@@ -4574,7 +4672,7 @@ int serve(Session& ss) {
+         std::string line;
+         if (!writing()) {
+             if (!lines.pop_for(line, 250.0)) {
+-                ss.maybe_shrink_host_ram(false);
++                ss.maybe_shrink_host_ram(false, /*idle=*/true);
+                 continue;
+             }
+         } else if (!lines.try_pop(line) && !(co_due > 0 && lines.pop_for(line, kCoWaitMs))) {
+@@ -4714,6 +4812,41 @@ int serve(Session& ss) {
+         std::string file;
+         // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
+         // that much VRAM to other programs; alone, back to what the engine started with
++        // CTX <tokens>: the context the attention caches hold, changed in the loaded engine (Qwen4, no restart).
++        // Between requests only: every cached KV goes (the parked conversations with it).
++        if (line.rfind("CTX", 0) == 0 && (line.size() == 3 || line[3] == ' ')) {
++            if (writing()) {
++                std::printf("CTXERR not while a request is writing\n");
++                std::fflush(stdout);
++                continue;
++            }
++            const char* arg = line.c_str() + 3;
++            char* end = nullptr;
++            const long long tok = std::strtoll(arg, &end, 10);
++            if (line.size() == 3 || end == arg || *end != '\0' || tok < 16 || tok > (1 << 22)) {
++                std::printf("CTXERR expected: CTX <tokens>\n");
++                std::fflush(stdout);
++                continue;
++            }
++            const Clock::time_point t0 = Clock::now();
++            const int was = engine.context_tokens();
++            try {
++                // As a control-vector switch: every held sequence is stale, not just the current one.
++                ss.kept.drop_all();
++                for (auto& bslot : slots) bslot = Slot{};
++                const int bound_before = engine.bound();
++                for (int b = 0; b < engine.sequences(); ++b) { engine.bind(b); engine.reset(); }
++                engine.bind(bound_before);
++                engine.resize_context((int) tok);
++                std::printf("CTX %d %d %.1f\n", was, engine.context_tokens(), ms_since(t0));
++                std::fflush(stdout);
++            } catch (const std::exception& e) {
++                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
++                std::printf("CTXERR %s\n", e.what());
++                std::fflush(stdout);
++            }
++            continue;
++        }
+         if (line.rfind("VRAM", 0) == 0 && (line.size() == 4 || line[4] == ' ')) {
+             if (writing()) {
+                 std::printf("ERR VRAM: not while batch slots are writing\n");
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 05f194e..dede2db 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -2585,6 +2585,162 @@ void Qwen4::alloc_caches() {
+     if (hostkv_planned() && hk_scratch_.counters != nullptr) hk_init_state();   // (assign_scratch() runs before this)
+ }
+ 
++
++// 2026-12-24: the context changed in a loaded engine (main.cpp's CTX, between requests).  What is sized by
++// opt_.max_context goes back and is made again at the new size: the pinned host KV of every attention
++// layer, the QSA index pool (a sequence buffer), the attention scores; and what the engine reads of the
++// context out of its own memory is built again: assign_scratch()'s host-KV mark table and the two layout
++// decisions it takes (fdec_, fattn_), the QSA gather's stamps, list and lent VRAM.  Every cached KV
++// belongs to the old capacity: the caller has dropped the parked conversations, reset() drops the
++// sequence's own.  Only what this engine's own configuration uses is handled; the rest throws before
++// anything is given back.  A failure part way through (the pinned host KV does not fit, say) puts the old
++// context back: the caller is told, and the engine serves as it did.
++void Qwen4::resize_context(int tokens) {
++#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
++    (void) tokens;
++    throw std::runtime_error("resize_context: this backend does not resize the context at runtime");
++#else
++    if (tokens == (int) opt_.max_context) return;
++    if (tokens < 16) throw std::runtime_error("the context must be at least 16 tokens");
++    if (tokens > (1 << 22)) throw std::runtime_error("the context is larger than this resize allows (4M tokens)");
++    if (basinkv_on()) throw std::runtime_error("the context cannot be resized at runtime with --basinkv");
++    if (kv_staged_)
++        throw std::runtime_error("the context cannot be resized at runtime with --kv-block-stage-above");
++    if (opt_.batch > 0) throw std::runtime_error("the context cannot be resized at runtime with --batch");
++    if (opt_.kv_format != KvFmt::kQ8_0 || opt_.kv_resident <= 0)
++        throw std::runtime_error("the context can be resized at runtime with --kv q8_0 and --kv-resident only");
++    if (tokens <= opt_.kv_resident)
++        throw std::runtime_error("the context must be larger than the VRAM KV ring (" +
++                                 std::to_string(opt_.kv_resident) + " cells)");
++    if (qsa_sel_cap_ > 0 && !hostkv_on())
++        throw std::runtime_error("the context cannot be resized at runtime with the QSA cell cache (no host KV)");
++
++    const int was = (int) opt_.max_context;
++    try {
++        resize_context_body(tokens);
++    } catch (...) {
++        try {
++            resize_context_body(was);
++        } catch (...) {
++        }
++        throw;
++    }
++#endif
++}
++
++void Qwen4::resize_context_body(int tokens) {
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
++    // The QSA index pools are sequence buffers: find their places before anything goes, so a throw below
++    // is not a half-done resize.
++    std::vector<std::pair<size_t, size_t>> pools;   // (slot, bufs_ index)
++    for (size_t si = 0; si < slots_.size(); ++si) {
++        const CacheSlot& S = slots_[si];
++        if (!S.idx_pool) continue;
++        size_t bi = bufs_.size();
++        for (size_t i = 0; i < bufs_.size(); ++i)
++            if (bufs_[i].p == (void*) S.idx_pool) { bi = i; break; }
++        if (bi == bufs_.size())
++            throw std::runtime_error("resize_context: the QSA index pool is not a sequence buffer");
++        pools.emplace_back(si, bi);
++    }
++
++    drop_all_recordings();   // synchronizes, then drops every recording: they hold the addresses that go
++
++    const size_t codes_row = (size_t) n_kv_ * (size_t) head_dim_;
++    const size_t scales_row = (size_t) n_kv_ * (size_t) (head_dim_ / 32) * sizeof(uint16_t);
++
++    // 1. the pinned host KV: a row per token of every attention layer (q8_0: codes and scales, K and V)
++    for (CacheSlot& S : slots_) {
++        hfree(S.h_k_codes); S.h_k_codes = nullptr;
++        hfree(S.h_k_scales); S.h_k_scales = nullptr;
++        hfree(S.h_v_codes); S.h_v_codes = nullptr;
++        hfree(S.h_v_scales); S.h_v_scales = nullptr;
++    }
++
++    opt_.max_context = tokens;
++
++    // 2. the QSA index pool: its place in bufs_ stays (the again_ protocol counts them in order), its size does not
++    for (const auto& it : pools) {
++        CacheSlot& S = slots_[it.first];
++        const Block& B = blocks_[(size_t) S.il];
++        const size_t bytes = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block) * (size_t) idx_dim_ *
++                             idx_elem_bytes();
++        dfree(S.idx_pool);
++        void* p = dmalloc(bytes, "QSA indexer pool (streamed KV)");
++        zero_vram(p, bytes);
++        bufs_[it.second].p = p;
++        bufs_[it.second].bytes = bytes;
++        S.idx_pool = (float*) p;
++    }
++
++    // 3. the attention scores (dense attention's chunks, the QSA split-K partials): chunk_ first, its size follows
++    chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), size_t(1), (size_t) rows_);
++    {
++        const size_t dense_sf = (size_t) chunk_ * (size_t) n_head_ * (size_t) opt_.max_context;
++        const size_t qsa_chunks = qsa_sel_cap_ > 0 ? (size_t) ((qsa_sel_cap_ + 63) / 64) : 0;
++        const size_t qsa_part_sf =
++            qsa_chunks > 0 ? size_t(16) * (size_t) n_head_ * qsa_chunks * (size_t) (head_dim_ + 2) : 0;
++        const size_t qsa_score_min =
++            qsa_sel_cap_ > 0 ? (size_t) std::max(8, opt_.window) * (size_t) ((opt_.max_context + 3) / 4) : 0;
++        score_floats_ = std::max({dense_sf, qsa_part_sf, qsa_score_min});
++    }
++    dfree(score_);
++    score_ = (float*) dmalloc(score_floats_ * sizeof(float), "the attention's scores");
++
++    // 4. the host KV again, a row per token of the new context
++    const size_t full = (size_t) opt_.max_context;
++    size_t attn_slots = 0;
++    for (CacheSlot& S : slots_) {
++        if (!runs(S.il)) continue;
++        const Block& B = blocks_[(size_t) S.il];
++        if (B.gdn) continue;
++        ++attn_slots;
++        S.h_k_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention k_codes");
++        S.h_k_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention k_scales");
++        S.h_v_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention v_codes");
++        S.h_v_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention v_scales");
++    }
++
++    // 5. the QSA gather's stamps and list (made by the first long read, not by alloc_caches) and the VRAM
++    //    they lend: all of them were sized for the context that was
++    dfree(qsa_stamp_); qsa_stamp_ = nullptr;
++    dfree(qsa_gather_list_); qsa_gather_list_ = nullptr;
++    dfree(qsa_gather_list_n_); qsa_gather_list_n_ = nullptr;
++    lend_give();
++    for (Mapped& m : qsa_gm_) { vmm_free(m); m = Mapped{}; }
++    qsa_gather_epoch_ = 0;
++    qsa_gather_owner_ = nullptr;
++
++    // 6. the host-KV block cache's mark table (an int per 4 tokens) and the two layout decisions that
++    //    assign_scratch() takes from the context: give them back and let it make them again
++    dfree(hk_scratch_.mark); hk_scratch_.mark = nullptr;
++    dfree(hk_scratch_.miss_blk); hk_scratch_.miss_blk = nullptr;
++    dfree(hk_scratch_.miss_slot); hk_scratch_.miss_slot = nullptr;
++    dfree(hk_scratch_.counters); hk_scratch_.counters = nullptr;
++    hk_scratch_.miss_cap = 0;
++    dfree(hk_ids_); hk_ids_ = nullptr;
++    dfree(hk_at_off_); hk_at_off_ = nullptr;
++    hk_ready_ = false;
++    fdec_ = false;   // fdec_fits() takes the context: decide it again for the new one
++    fattn_ = false;  // (takes score_floats_ too)
++    // as use_scratch()/layout_prompt_buffers(): the scratch is laid out again from its start
++    scratch_at_ = 0;
++    shared_scratch();
++    assign_scratch();
++
++    // 7. every cached KV belongs to the old capacity: drop the sequence's own
++    reset();
++    kv_rows_ = kv_reach_ = 0;
++    for (Seq& q : seqs_) { q.pos = q.draft_pos = q.kv_rows = q.kv_reach = 0; q.ahead_pos = -1; }
++    cover(1);
++    std::fprintf(stderr, "strata-poly: context resized to %d; host KV %.1f GiB, scores %.1f MiB\n", (int) opt_.max_context,
++                 (double) (attn_slots * full * (2 * codes_row + 2 * scales_row)) / (1u << 30),
++                 (double) (score_floats_ * sizeof(float)) / (1u << 20));
++#else
++    (void) tokens;
++#endif
++}
++
+ void Qwen4::assign_scratch() {
+     const size_t n = (size_t) buf_rows_;
+     const size_t heads = n * (size_t) n_head_ * (size_t) head_dim_;
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index 3c06c9c..771f6d2 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -175,6 +175,8 @@ protected:
+     void on_burst_rollback() override;
+     void alloc_caches() override;
+     void assign_scratch() override;
++    void resize_context(int tokens) override;
++    void resize_context_body(int tokens);   ///< resize_context() once, without the rollback
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+     bool scratch_layouts() const override { return true; }
+ #endif
