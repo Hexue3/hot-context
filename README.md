@@ -3,13 +3,15 @@
 为 PolyStrata（Qwen4 后端）引擎加的 **进程内上下文 resize**：不用重启引擎（原来改 `config/context.txt` 要重启 8051，加载 27 s）。
 
 > 这是从 `C:\Qwen4-8G-Turbo` 那条线拆出来的一份独立改动素材，可以放进新仓库。
-> 引擎补丁的基线是「PolyStrata 5d1dc8a0 + `native/qwen4-sm89.patch`」（即 Qwen4-8G-Turbo 打过补丁的源码树）。
+> 引擎补丁的基线是「PolyStrata 5d1dc8a0 + Qwen4-8G-Turbo 那条线的基线补丁 `native/qwen4-sm89.patch`」。
+> **注意：`qwen4-sm89.patch` 是历史文件名，与显卡无关**（源码 diff，不挑架构）。本机是 50 系 **sm_120** Blackwell：
+> `build-info.target_arch = sm_120`，构建目录 `build-sm120`，产物 exe 是 `qwen4-sm120.exe`。
 
 ## 包内容
 
 | 路径 | 说明 |
 |---|---|
-| `engine/ctx-resize.patch` | 引擎改动（5 个文件，+/- 共 214 行）的 unified diff，相对打过 `qwen4-sm89.patch` 的树 |
+| `engine/ctx-resize.patch` | 引擎改动（5 个文件，+/- 共 214 行）的 unified diff，相对打过基线补丁 `qwen4-sm89.patch` 的树（源码 diff，与架构无关） |
 | `engine/*.cpp *.hpp` | 改后的完整文件（`qwen4.cpp qwen4.hpp engine.cpp engine.hpp main.cpp`），与补丁同一状态 |
 | `python/ctx-resize.patch` | Python 侧改动（`serve.py`、`qwen_local/dispatch.py`、`qwen_local/session.py`） |
 | `python/...` | 改后的完整文件 |
@@ -66,7 +68,7 @@ Invoke-RestMethod http://127.0.0.1:8051/v1/context -Method Post -ContentType 'ap
 - CTX 是**运行时**的：`config/context.txt` 仍是启动默认值；重启回到文件值（想持久就改文件）。
 - harness 的 contextWindow（DSH 是 `cordis.patch.yml`）要自己设成同一个数。
 
-## 实测（2026-12-24，RTX 5070 级 sm_120 8GB，32 GB 内存，ctx 默认 524288）
+## 实测（2026-12-24，50 系 sm_120 8GB，32 GB 内存，ctx 默认 524288）
 
 - `524288 → 262144`: 200, **0.7 s**；`/health` ctx 262144；chat 200
 - `262144 → 524288`: 200, **0.6 s**；chat 200
@@ -77,7 +79,7 @@ Invoke-RestMethod http://127.0.0.1:8051/v1/context -Method Post -ContentType 'ap
 ## 打补丁
 
 ```bash
-# 在打过 qwen4-sm89.patch 的 PolyStrata 源码树（engine/src/poly 所在目录）上：
+# 在打过基线补丁 qwen4-sm89.patch 的 PolyStrata 源码树（engine/src/poly 所在目录）上：
 git apply  engine/ctx-resize.patch     # 或：patch -p1 < engine/ctx-resize.patch
 git apply  python/ctx-resize.patch     # 在 Qwen4-8G-Turbo 那条线（serve.py 所在目录）上
 ```
