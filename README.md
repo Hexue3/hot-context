@@ -7,6 +7,17 @@
 > **注意：`qwen4-sm89.patch` 是历史文件名，与显卡无关**（源码 diff，不挑架构）。本机是 50 系 **sm_120** Blackwell：
 > `build-info.target_arch = sm_120`，构建目录 `build-sm120`，产物 exe 是 `qwen4-sm120.exe`。
 
+## 上游（Attribution）
+
+| 层 | 仓库 | 说明 |
+|---|---|---|
+| 最顶上游 | [simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata) | 推理引擎本体（MIT，见 `PolyStrata-LICENSE`） |
+| 中间层 | [appergb/Qwen4-8G-Turbo](https://github.com/appergb/Qwen4-8G-Turbo) | Qwen4-8G-Turbo：引擎与模型的各项优化（本地补丁、推理调优、量化等）；本仓库的基线就是这条线 |
+| 本仓库 | Hexue3/hot-context | 在 Qwen4-8G-Turbo 之上只加：**运行时热改上下文**（`Engine::resize_context` / `CTX` / `POST /v1/context`） |
+
+`engine/ctx-resize.patch` 是相对「Qwen4-8G-Turbo 那条线的引擎树 = PolyStrata 5d1dc8a0 + `qwen4-sm89.patch`」的增量；
+基线补丁已放在 `engine/qwen4-sm89.patch`（先打它、再打 `ctx-resize.patch`）。模型/引擎的优化归功于上面两层，本仓库只负责热改上下文这一件事。
+
 ## 包内容
 
 | 路径 | 说明 |
