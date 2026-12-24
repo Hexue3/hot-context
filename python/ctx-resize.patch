@@ -1,0 +1,114 @@
+--- a/serve.py
++++ b/serve.py
+@@ -462,7 +462,7 @@
+             self.session = ""
+             return True
+ 
+-        if self.route in ("/shutdown", "/warm"):
++        if self.route in ("/shutdown", "/warm", "/v1/context", "/context"):
+             if self.client_address[0] != "127.0.0.1":
+                 self.failure(403, "Local management only", error_type="permission_error")
+                 return False
+@@ -905,6 +905,22 @@
+     def do_POST(self):
+         if not self.common():
+             return
++        if self.route in ("/v1/context", "/context"):
++            # 2026-12-24: the context the attention caches hold, changed in the loaded engine (CTX, no restart).
++            # Between requests only; every cached KV (parked conversations too) goes.  127.0.0.1 only.
++            if not self.server.dispatch.maintenance():
++                self.failure(409, "A request is in progress")
++                return
++            try:
++                body = self._read_json_body()
++                tokens = body.get("tokens", body.get("context"))
++                self.response(200, self.server.worker.set_context(tokens))
++            except Exception as exc:
++                self.failure(400, f"{type(exc).__name__}: {exc}")
++            finally:
++                self.server.gate.release()
++            return
++
+         if self.route in ("/shutdown", "/warm"):
+             if not self.server.admin or not hmac.compare_digest(
+                 self.headers.get("X-Local-Admin", "").encode(), self.server.admin.encode()
+--- a/qwen_local/dispatch.py
++++ b/qwen_local/dispatch.py
+@@ -193,6 +193,7 @@
+         self.live = {}
+         self.admission = None
+         self.fault = None
++        self.ctx_reply = None
+         self.peak = 0
+         self.closing = False
+         self.last_progress = time.monotonic()
+@@ -230,6 +231,30 @@
+         except OSError as exc:
+             self._fail("Native input pipe closed")
+             raise EngineError(self.fault) from exc
++
++    def set_context(self, tokens):
++        """CTX <tokens>: the loaded engine resizes the context its attention caches hold, in place.
++
++        Between requests only: the caller holds the gate (LocalSession takes dispatch.maintenance()).
++        Returns the context the engine reports it holds now."""
++        with self.cv:
++            if self.live or self.admission is not None:
++                raise EngineError("A request is in progress")
++            self.ctx_reply = None
++            self._write(f"CTX {int(tokens)}\n")
++            deadline = time.monotonic() + 180.0
++            while self.ctx_reply is None:
++                left = deadline - time.monotonic()
++                if left <= 0:
++                    raise EngineError("No answer to CTX")
++                self.cv.wait(min(left, 1.0))
++            reply = self.ctx_reply
++            self.ctx_reply = None
++        if reply[0] == b"CTXERR":
++            raise EngineError(b" ".join(reply[1:]).decode("utf8", "replace") or "CTX failed")
++        context = int(reply[2])
++        self.active_budget = context + 98304
++        return context
+ 
+     def _finish(self, frame, result):
+         frame.job.processing(False)
+@@ -385,6 +410,11 @@
+         op = fields[0]
+         if op in (b"CSTAT", b"INFO"):
+             return
++        if op in (b"CTX", b"CTXERR"):
++            # the answer to NativeBatch.set_context(): CTX <was> <now> <ms> | CTXERR <why>
++            self.ctx_reply = fields
++            self.cv.notify_all()
++            return
+         f = self.live[int(fields[1])] if op in (b"BT", b"BDONE") else self.admission
+         if op == b"ERR":
+             reason = b" ".join(fields[1:]).decode("utf8", "replace")[:250]
+--- a/qwen_local/session.py
++++ b/qwen_local/session.py
+@@ -750,6 +750,24 @@
+             parallel=self.slots,
+             **details,
+         )
++
++    def set_context(self, context):
++        """The context the engine's attention caches hold, changed in the loaded engine (CTX, no restart).
++
++        Between requests only: the caller holds dispatch.maintenance().  Every cached KV is dropped."""
++        if not isinstance(context, int) or isinstance(context, bool) or not 8192 <= context <= MAX_CONTEXT:
++            raise ValueError("Invalid context")
++        batch, proc = self.batch, self.proc
++        if not (batch and proc and proc.poll() is None and not batch.fault):
++            raise RuntimeError("The engine is not loaded")
++        was = self.capacity
++        if context == was:
++            return dict(was=was, context=was, changed=False)
++        start = time.monotonic()
++        got = batch.set_context(context)
++        self.capacity = got
++        self.last_used = time.monotonic()
++        return dict(was=was, context=got, changed=True, seconds=round(time.monotonic() - start, 1))
+ 
+     def warm(self):
+         if self.batch and not self.batch.fault and self.proc.poll() is None:

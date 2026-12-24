@@ -1,0 +1,13 @@
+diff --git a/engine/src/poly/cpu_experts.cpp b/engine/src/poly/cpu_experts.cpp
+index 42789fa..4047327 100644
+--- a/engine/src/poly/cpu_experts.cpp
++++ b/engine/src/poly/cpu_experts.cpp
+@@ -33,7 +33,7 @@
+ namespace strata::quant::avx2 {
+ // Defined in quant/x86/dot_avx2.cpp. dst[q] = min(g[q]*gs, limit) / (1 + exp(-g)) * clamp(u[q]*us, -limit, limit).
+ // AVX2+FMA polynomial expf: max relative error ~1.2e-7 vs std::exp (guarded by STRATA_POLY_CPU_FAST_SILU).
+-void poly_silu_span_avx2(int n, float* dst, const float* g, const float* u, float g_scale, float u_scale, float limit);
++void poly_silu_span_avx2(int n, float* __restrict dst, const float* __restrict g, const float* __restrict u, float g_scale, float u_scale, float limit);
+ }  // namespace strata::quant::avx2
+ #endif
+ 
