@@ -7,17 +7,22 @@
 > **注意：`qwen4-sm89.patch` 是历史文件名，与显卡无关**（源码 diff，不挑架构）。本机是 50 系 **sm_120** Blackwell：
 > `build-info.target_arch = sm_120`，构建目录 `build-sm120`，产物 exe 是 `qwen4-sm120.exe`。
 
-## 上游与归属（Attribution）
+## 上游
 
-| 层 | 仓库 | 说明 |
-|---|---|---|
-| 最顶上游 | [simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata) | 推理引擎本体（MIT，见 `PolyStrata-LICENSE`） |
-| 同一作者 · 优化主线 | [appergb/Qwen4-8G-Turbo](https://github.com/appergb/Qwen4-8G-Turbo) | 这条线的完整工程：**引擎与模型的各项优化**（本地补丁、KV/专家内存调度、投机解码、量化、1M 上下文、性能调优……）—— 本人的工作 |
-| 本仓库 | Hexue3/hot-context | 同一条优化线的最新增量：**运行时热改上下文**（`Engine::resize_context` / `CTX` / `POST /v1/context`），并随带主线的基线补丁 |
+- [appergb/Qwen4-8G-Turbo](https://github.com/appergb/Qwen4-8G-Turbo) — 本仓库基于它
+- [simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata) — 最顶上游（MIT，见 `PolyStrata-LICENSE`）
 
-`engine/ctx-resize.patch` 是相对「Qwen4-8G-Turbo 主线的引擎树 = PolyStrata 5d1dc8a0 + `qwen4-sm89.patch`」的增量；
-基线补丁在 `engine/qwen4-sm89.patch`（先打它、再打 `ctx-resize.patch`）。
-引擎与模型的优化是 `appergb/Qwen4-8G-Turbo` 的内容（作者本人），本仓库是这条线的延续与最新一笔。
+## 我们在这条线上的优化
+
+- **运行时热改上下文**（本仓库主体）：`Engine::resize_context` / `Qwen4::resize_context` —— Qwen4 进程内 resize（pinned host KV 四表、QSA idx_pool、score、hk mark、QSA gather 原地重建；空闲时执行；失败自动回滚）；`CTX <tokens>` 与 `POST /v1/context`；256K↔512K 约 0.6–0.7 s
+- **引擎内动态内存回收**：proactive 高水位 working-set trim（`maybe_shrink_host_ram`，`STRATA_POLY_SELF_TRIM_HEADROOM_MIB` 默认 1536、`STRATA_POLY_SELF_TRIM_INTERVAL_MS` 3000），替代原来到软下限才动的锯齿；trim 改 detached 后台线程（`Session::TrimJob`），不再阻塞 decode（实测同步版 1.1 s 顿卡）
+- **自适应 cold-expert mirror**：上限由 context 与内存自动推导 —— `mirror = clamp(round(total×0.5 − host_kv_gib − max(3.0, total×0.18)), 2, 16)`（32G：256K→8 / 512K→5 / 1M→2 GiB；16G/64G 同理；显式 env 仍优先），config 里写死的值删掉
+- **修 `kv_format` 被静默忽略的 bug**：`lowbit_engine.py` 的 `kv = "q8_0" if slots > 1 else kv_format(...)`（之前 slots>1 时永远走 q8_0）
+- **上下文 256K → 512K**：`config/context.txt` = 524288，DSH `contextWindow` 524288（tests / lint 同步）
+- **A/B 后落地的调优**：`tail_skip=3`、`STRATA_POLY_HC_FP8=1`、cold-expert mirror 4→8 GiB（冷 prefill −11%）、`expert-swaps=32` 精调、上游 INSTANT_SAM15 移植到 sm_120、CPU threads 12→8 / PLE 32→8 等
+- **测过否决的**（避免重复踩）：nvfp4 KV（草稿接受率 81→65%）、`READ_MIB` 1024、`stage_next=1` / `stage_ahead=1024`、`window 12`（引擎上限 8）、单独 mirror 4→8 试 prefill
+
+`engine/ctx-resize.patch` 是相对基线（PolyStrata 5d1dc8a0 + `qwen4-sm89.patch`）的增量；基线补丁在 `engine/qwen4-sm89.patch`（先打它、再打 `ctx-resize.patch`）。
 
 ## 包内容
 
