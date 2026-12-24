@@ -28,7 +28,7 @@
 | 路径 | 说明 |
 |---|---|
 | `TUNING.md` | 这条线的优化台账（2026-12-23 起，§30–§38 是这一轮的自研优化） |
-| `engine/qwen4-sm89.patch` | **基线补丁**（上游 5d1dc8a0 → 打过补丁的树），从 Qwen4-8G-Turbo 的 `native/qwen4-sm89.patch` 带过来；先打它，再打 `ctx-resize.patch` |
+| `engine/qwen4-sm89.patch` | **基线补丁**（上游 5d1dc8a0 → 打过补丁的树），从 Qwen4-8G-Turbo 的 `native/qwen4-sm89.patch` 带过来；先打它，再打 `local-sm120-msvc-fix.patch`、`hot-context.patch` |
 | `LICENSE` | MIT（Hexue3，覆盖本仓的补丁/胶水/文档）；`PolyStrata-LICENSE` 是上游 PolyStrata 的 MIT |
 | `engine/local-sm120-msvc-fix.patch` | MSVC 编译修正（1 行：`__restrict` 声明对齐；只影响编译，不改行为） |
 | `engine/hot-context.patch` | 引擎改动（5 个文件）的 unified diff：热改上下文 + INSTANT_SAM15 移植 + working-set trim；相对「PolyStrata 5d1dc8a0 + `qwen4-sm89.patch`」的树（LF 行尾） |
